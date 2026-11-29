@@ -1,3 +1,4 @@
+import os
 import subprocess
 from typing import Annotated, TypedDict
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -6,6 +7,7 @@ from langgraph.graph.message import add_messages
 from config import get_llm
 from src.tools.workspace_tools import (
     _resolve_safe_path,
+    _build_env,
     clone_repository,
     write_project_file,
     run_workspace_command,

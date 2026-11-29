@@ -14,28 +14,38 @@ Resume behaviour (--resume flag in main.py):
   This means you can safely Ctrl+C at any time and resume later —
   only incomplete work will run again.
 
+Git behaviour:
+  If the task file's project_folder is a git repo, the orchestrator
+  creates/reuses an agent branch, commits after each approved task,
+  pushes after each commit, and opens a PR at the end of the session.
+  Requires GITHUB_TOKEN env var or --github-token CLI arg for PR opening.
+
 Validator behaviour:
   Validation failures never crash the orchestrator. The agent retries up
   to MAX_ATTEMPTS times; if still failing the task is recorded as failed
   and the orchestrator continues with the next task.
 """
 
+import os
 import sqlite3
 import uuid
 from datetime import datetime
 from pathlib import Path
 
 from src.graphs.dev_graph import create_dev_graph
+from src.orchestrator.git_manager import GitManager
 from src.orchestrator.task_parser import Task, TaskFile
 
 ORCHESTRATOR_DB = "/mnt/dados/historico/orquestrador.db"
+WORKSPACE_ROOT = Path("/mnt/dados/workspace")
 
 
 class Orchestrator:
-    def __init__(self, db_path: str = ORCHESTRATOR_DB):
+    def __init__(self, db_path: str = ORCHESTRATOR_DB, github_token: str | None = None):
         self.db_path = db_path
+        self.github_token = github_token or os.environ.get("GITHUB_TOKEN")
         self._init_db()
-        self._graph = None  # lazy init; avoids loading before needed
+        self._graph = None
 
     # ------------------------------------------------------------------
     # DB setup
@@ -58,7 +68,6 @@ class Orchestrator:
                     timestamp TEXT
                 )
             """)
-            # index for fast resume lookups
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_task_key_approved
                 ON task_runs (task_key, approved)
@@ -69,13 +78,31 @@ class Orchestrator:
     # ------------------------------------------------------------------
 
     def _already_approved(self, task_key: str) -> bool:
-        """Returns True if this task was previously completed successfully."""
         with sqlite3.connect(self.db_path) as conn:
             row = conn.execute(
                 "SELECT id FROM task_runs WHERE task_key = ? AND approved = 1 LIMIT 1",
                 (task_key,),
             ).fetchone()
         return row is not None
+
+    # ------------------------------------------------------------------
+    # Git helpers
+    # ------------------------------------------------------------------
+
+    def _make_git_manager(self, project_folder: str) -> GitManager | None:
+        """Returns a GitManager if the project folder is a git repo, else None."""
+        project_path = WORKSPACE_ROOT / project_folder
+        if not (project_path / ".git").exists():
+            print(
+                f"[GIT] '{project_folder}' is not a git repo — skipping git integration.",
+                flush=True,
+            )
+            return None
+        return GitManager(
+            project_path=str(project_path),
+            project_name=project_folder,
+            github_token=self.github_token,
+        )
 
     # ------------------------------------------------------------------
     # Graph
@@ -109,7 +136,6 @@ class Orchestrator:
         try:
             result = self._get_graph().invoke(input_data, config=config)
         except Exception as exc:
-            # never let a task crash the orchestrator
             print(f"[ORCHESTRATOR] Unexpected error in task {task.index + 1}: {exc}", flush=True)
             result = {"approved": False, "attempts": 0}
 
@@ -144,22 +170,22 @@ class Orchestrator:
     def run_task_file(self, task_file: TaskFile, resume: bool = False) -> list[dict]:
         """
         Runs all tasks from a parsed TaskFile, each with a fresh context.
-
-        If resume=True, tasks that are already recorded as approved in the DB
-        are skipped without re-running.
+        Commits after each approved task and opens a PR at the end of the session.
         """
         run_id = str(uuid.uuid4())
         results = []
         total = len(task_file.tasks)
 
+        # git setup
+        git = self._make_git_manager(task_file.project_folder)
+        if git:
+            git.setup_branch(resume=resume)
+
         for task in task_file.tasks:
             position = f"{task.index + 1}/{total}"
 
             if resume and self._already_approved(task.task_key):
-                print(
-                    f"\n[ORCHESTRATOR] Task {position} already approved — skipping.",
-                    flush=True,
-                )
+                print(f"\n[ORCHESTRATOR] Task {position} already approved — skipping.", flush=True)
                 results.append({"approved": True, "attempts": 0, "skipped": True})
                 continue
 
@@ -169,6 +195,21 @@ class Orchestrator:
 
             status = "APPROVED" if result.get("approved") else "FAILED"
             print(f"\n[ORCHESTRATOR] Task {position} finished: {status}", flush=True)
+
+            # commit regardless of approval — approved = feat commit, failed = wip commit
+            # so partial work is never lost
+            if git:
+                git.commit_task(task.index, task.objective, result.get("approved", False))
+
+        # open PR at end of session
+        if git:
+            approved_count = sum(1 for r in results if r.get("approved") and not r.get("skipped"))
+            failed_count = sum(1 for r in results if not r.get("approved"))
+            git.open_pr(
+                completed=approved_count,
+                total=total,
+                failed=failed_count,
+            )
 
         self._print_summary(results)
         return results
