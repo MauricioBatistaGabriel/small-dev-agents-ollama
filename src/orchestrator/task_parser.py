@@ -18,8 +18,12 @@ Rules:
 - Each [task] block requires at least `objective`.
 - `validate` is optional; omitting it means no validation command.
 - Lines starting with # are treated as comments and ignored.
+- Task order is significant: tasks are identified by their position index (0-based)
+  combined with project_folder and objective to produce a stable task_key used
+  for resume/idempotency checks.
 """
 
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -28,12 +32,20 @@ from pathlib import Path
 class Task:
     objective: str
     validate: str = ""
+    index: int = 0       # 0-based position in the file
+    task_key: str = ""   # stable identifier for resume logic
 
 
 @dataclass
 class TaskFile:
     project_folder: str
     tasks: list[Task] = field(default_factory=list)
+
+
+def _make_task_key(project_folder: str, index: int, objective: str) -> str:
+    """Produces a stable hash key for a task, used to detect already-completed work."""
+    raw = f"{project_folder}:{index}:{objective}"
+    return hashlib.sha1(raw.encode()).hexdigest()
 
 
 def parse_task_file(path: str | Path) -> TaskFile:
@@ -57,7 +69,7 @@ def _parse(text: str) -> TaskFile:
         # new task block
         if line.lower() == "[task]":
             if current is not None:
-                tasks.append(_build_task(current))
+                tasks.append(_build_task(current, project_folder, len(tasks)))
             current = {}
             continue
 
@@ -76,7 +88,7 @@ def _parse(text: str) -> TaskFile:
 
     # flush last task
     if current is not None:
-        tasks.append(_build_task(current))
+        tasks.append(_build_task(current, project_folder, len(tasks)))
 
     if not project_folder:
         raise ValueError("Task file is missing required 'project_folder' field.")
@@ -86,10 +98,15 @@ def _parse(text: str) -> TaskFile:
     return TaskFile(project_folder=project_folder, tasks=tasks)
 
 
-def _build_task(data: dict[str, str]) -> Task:
+def _build_task(data: dict[str, str], project_folder: str | None, index: int) -> Task:
     if "objective" not in data:
-        raise ValueError(f"A [task] block is missing the required 'objective' field: {data}")
+        raise ValueError(
+            f"A [task] block is missing the required 'objective' field: {data}"
+        )
+    objective = data["objective"]
     return Task(
-        objective=data["objective"],
+        objective=objective,
         validate=data.get("validate", ""),
+        index=index,
+        task_key=_make_task_key(project_folder or "", index, objective),
     )

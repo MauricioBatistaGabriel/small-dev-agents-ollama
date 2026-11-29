@@ -28,6 +28,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Path to a task file. Runs all tasks sequentially with fresh context each.",
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        default=False,
+        help="Skip tasks already recorded as approved in the DB (use after an interruption).",
+    )
 
     # --- single-task mode ---
     parser.add_argument(
@@ -85,22 +91,24 @@ def run_single(args: argparse.Namespace):
     print("Attempts:", result["attempts"])
 
 
-def run_file(file_path: str):
+def run_file(file_path: str, resume: bool = False):
     from src.orchestrator.task_parser import parse_task_file
     from src.orchestrator.runner import Orchestrator
 
     task_file = parse_task_file(file_path)
     print(f"[ORCHESTRATOR] Project folder : {task_file.project_folder}")
     print(f"[ORCHESTRATOR] Tasks loaded   : {len(task_file.tasks)}")
+    if resume:
+        print("[ORCHESTRATOR] Resume mode    : ON (approved tasks will be skipped)")
 
-    Orchestrator().run_task_file(task_file)
+    Orchestrator().run_task_file(task_file, resume=resume)
 
 
 def main():
     args = parse_args()
 
     if args.file:
-        run_file(args.file)
+        run_file(args.file, resume=args.resume)
     else:
         run_single(args)
 
