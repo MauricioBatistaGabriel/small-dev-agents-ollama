@@ -1,0 +1,214 @@
+"""
+GitManager: handles branch creation, per-task commits, and PR opening
+for a workspace project repository.
+
+Behaviour:
+- On first run: creates a branch named agent/<project>-<date> and pushes it.
+- Per approved task: stages all changes in the project folder and commits
+  with a message describing the task.
+- On session end: opens a PR from the branch to main via the GitHub API
+  (no gh CLI required — uses only curl via subprocess).
+- On resume: reuses the existing branch if it already exists on the remote,
+  so commits from a resumed session continue on the same branch.
+"""
+
+import re
+import subprocess
+from datetime import datetime
+from pathlib import Path
+
+
+def _run(cmd: list[str], cwd: str | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=check)
+
+
+def _slug(text: str) -> str:
+    """Converts arbitrary text to a lowercase git-safe slug (max 40 chars)."""
+    text = text.lower()
+    text = re.sub(r"[^a-z0-9]+", "-", text)
+    text = text.strip("-")
+    return text[:40]
+
+
+class GitManager:
+    def __init__(self, project_path: str, project_name: str, github_token: str | None = None):
+        """
+        project_path  : absolute path to the git repo (e.g. /mnt/dados/workspace/cogniar-api)
+        project_name  : short name used in branch/PR (e.g. cogniar-api)
+        github_token  : optional GitHub PAT for opening PRs via API; if None, PR step is skipped
+        """
+        self.project_path = Path(project_path)
+        self.project_name = project_name
+        self.github_token = github_token
+        self.branch: str | None = None
+        self._remote_url: str | None = None
+
+    # ------------------------------------------------------------------
+    # Setup
+    # ------------------------------------------------------------------
+
+    def setup_branch(self, resume: bool = False) -> str:
+        """
+        Creates or reuses an agent branch.
+        Returns the branch name being used.
+        """
+        date_str = datetime.now().strftime("%Y%m%d")
+        branch_name = f"agent/{_slug(self.project_name)}-{date_str}"
+
+        # check if branch already exists on remote
+        result = _run(
+            ["git", "ls-remote", "--heads", "origin", branch_name],
+            cwd=str(self.project_path),
+            check=False,
+        )
+        branch_exists_remote = branch_name in result.stdout
+
+        # check if branch exists locally
+        result_local = _run(
+            ["git", "branch", "--list", branch_name],
+            cwd=str(self.project_path),
+            check=False,
+        )
+        branch_exists_local = branch_name in result_local.stdout
+
+        if branch_exists_remote or branch_exists_local:
+            # reuse — checkout and pull latest
+            _run(["git", "checkout", branch_name], cwd=str(self.project_path), check=False)
+            _run(["git", "pull", "origin", branch_name], cwd=str(self.project_path), check=False)
+            print(f"[GIT] Reusing branch: {branch_name}", flush=True)
+        else:
+            # create fresh from main
+            _run(["git", "checkout", "main"], cwd=str(self.project_path), check=False)
+            _run(["git", "pull", "origin", "main"], cwd=str(self.project_path), check=False)
+            _run(["git", "checkout", "-b", branch_name], cwd=str(self.project_path))
+            print(f"[GIT] Created branch: {branch_name}", flush=True)
+
+        self.branch = branch_name
+        self._remote_url = self._get_remote_url()
+        return branch_name
+
+    def _get_remote_url(self) -> str | None:
+        result = _run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=str(self.project_path),
+            check=False,
+        )
+        return result.stdout.strip() if result.returncode == 0 else None
+
+    # ------------------------------------------------------------------
+    # Per-task commit
+    # ------------------------------------------------------------------
+
+    def commit_task(self, task_index: int, objective: str, approved: bool) -> bool:
+        """
+        Stages all changes in the project folder and creates a commit.
+        Returns True if a commit was made, False if there was nothing to commit.
+        """
+        if not self.branch:
+            print("[GIT] No branch set — skipping commit.", flush=True)
+            return False
+
+        # stage everything
+        _run(["git", "add", "-A"], cwd=str(self.project_path), check=False)
+
+        # check if there's anything staged
+        status = _run(["git", "status", "--porcelain"], cwd=str(self.project_path), check=False)
+        if not status.stdout.strip():
+            print(f"[GIT] Task {task_index + 1}: nothing to commit.", flush=True)
+            return False
+
+        status_label = "feat" if approved else "wip"
+        short_obj = objective[:72].replace("\n", " ")
+        message = f"{status_label}(task-{task_index + 1}): {short_obj}"
+
+        result = _run(
+            ["git", "commit", "-m", message],
+            cwd=str(self.project_path),
+            check=False,
+        )
+
+        if result.returncode == 0:
+            # push after each commit so progress is safe on remote
+            push = _run(
+                ["git", "push", "-u", "origin", self.branch],
+                cwd=str(self.project_path),
+                check=False,
+            )
+            pushed = "✓" if push.returncode == 0 else "push failed"
+            print(f"[GIT] Task {task_index + 1}: committed and pushed ({pushed}).", flush=True)
+            return True
+        else:
+            print(f"[GIT] Commit failed: {result.stderr.strip()}", flush=True)
+            return False
+
+    # ------------------------------------------------------------------
+    # PR opening
+    # ------------------------------------------------------------------
+
+    def open_pr(self, completed: int, total: int, failed: int) -> str | None:
+        """
+        Opens a GitHub PR via the API using the stored token.
+        Returns the PR URL or None if skipped/failed.
+        """
+        if not self.github_token:
+            print("[GIT] No GitHub token — skipping PR creation.", flush=True)
+            return None
+
+        if not self._remote_url:
+            print("[GIT] Could not determine remote URL — skipping PR.", flush=True)
+            return None
+
+        repo = self._parse_github_repo(self._remote_url)
+        if not repo:
+            print(f"[GIT] Could not parse GitHub repo from: {self._remote_url}", flush=True)
+            return None
+
+        date_str = datetime.now().strftime("%Y-%m-%d")
+        title = f"agent({self.project_name}): session {date_str} — {completed}/{total} tasks"
+
+        body = (
+            f"## Agent session — {date_str}\n\n"
+            f"Automated development session on `{self.project_name}`.\n\n"
+            f"| | |\n"
+            f"|---|---|\n"
+            f"| Tasks completed | {completed}/{total} |\n"
+            f"| Tasks failed | {failed} |\n"
+            f"| Branch | `{self.branch}` |\n\n"
+            f"Each commit corresponds to one approved task. "
+            f"Failed tasks are marked as `wip` commits if any partial changes were staged.\n\n"
+            f"> To resume failed tasks: `python3 main.py --file <tasks.txt> --resume`"
+        )
+
+        import json
+        payload = json.dumps({"title": title, "body": body, "head": self.branch, "base": "main"})
+
+        result = _run([
+            "curl", "-s", "-X", "POST",
+            "-H", "Accept: application/vnd.github+json",
+            "-H", f"Authorization: Bearer {self.github_token}",
+            "-H", "X-GitHub-Api-Version: 2022-11-28",
+            f"https://api.github.com/repos/{repo}/pulls",
+            "-d", payload,
+        ], check=False)
+
+        try:
+            data = json.loads(result.stdout)
+            pr_url = data.get("html_url")
+            if pr_url:
+                print(f"[GIT] PR opened: {pr_url}", flush=True)
+                return pr_url
+            else:
+                print(f"[GIT] PR creation response: {result.stdout[:300]}", flush=True)
+                return None
+        except Exception as e:
+            print(f"[GIT] Failed to parse PR response: {e}", flush=True)
+            return None
+
+    @staticmethod
+    def _parse_github_repo(remote_url: str) -> str | None:
+        """Extracts 'owner/repo' from https or ssh remote URLs."""
+        # https://github.com/owner/repo.git
+        https_match = re.search(r"github\.com[:/](.+?/.+?)(?:\.git)?$", remote_url)
+        if https_match:
+            return https_match.group(1)
+        return None
