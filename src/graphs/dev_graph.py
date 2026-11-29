@@ -3,38 +3,49 @@ from langgraph.prebuilt import ToolNode
 
 from config import get_checkpointer
 from src.nodes.dev_nodes import (
-    TOOLS_EXECUTOR,
+    EXECUTOR_TOOLS,
     DevState,
-    arquiteto_node,
+    architect_node,
     executor_node,
-    validador_node,
+    validator_node,
 )
 
-MAX_TENTATIVAS = 3
+MAX_ATTEMPTS = 3
 
-def _rotear_executor(state: DevState) -> str:
-    ultima_msg = state["messages"][-1]
-    if getattr(ultima_msg, "tool_calls", None):
-        return "ferramentas"
-    return "validador"
 
-def _rotear_validador(state: DevState) -> str:
-    if state["aprovado"] or state["tentativas"] >= MAX_TENTATIVAS:
+def _route_executor(state: DevState) -> str:
+    last_message = state["messages"][-1]
+    if getattr(last_message, "tool_calls", None):
+        return "tools"
+    return "validator"
+
+
+def _route_validator(state: DevState) -> str:
+    if state["approved"] or state["attempts"] >= MAX_ATTEMPTS:
         return END
     return "executor"
 
-def criar_grafo_dev():
+
+def create_dev_graph():
     builder = StateGraph(DevState)
 
-    builder.add_node("arquiteto", arquiteto_node)
+    builder.add_node("architect", architect_node)
     builder.add_node("executor", executor_node)
-    builder.add_node("ferramentas", ToolNode(TOOLS_EXECUTOR))
-    builder.add_node("validador", validador_node)
+    builder.add_node("tools", ToolNode(EXECUTOR_TOOLS))
+    builder.add_node("validator", validator_node)
 
-    builder.add_edge(START, "arquiteto")
-    builder.add_edge("arquiteto", "executor")
-    builder.add_conditional_edges("executor", _rotear_executor, {"ferramentas": "ferramentas", "validador": "validador"})
-    builder.add_edge("ferramentas", "executor")
-    builder.add_conditional_edges("validador", _rotear_validador, {END: END, "executor": "executor"})
+    builder.add_edge(START, "architect")
+    builder.add_edge("architect", "executor")
+    builder.add_conditional_edges(
+        "executor",
+        _route_executor,
+        {"tools": "tools", "validator": "validator"},
+    )
+    builder.add_edge("tools", "executor")
+    builder.add_conditional_edges(
+        "validator",
+        _route_validator,
+        {END: END, "executor": "executor"},
+    )
 
     return builder.compile(checkpointer=get_checkpointer())
