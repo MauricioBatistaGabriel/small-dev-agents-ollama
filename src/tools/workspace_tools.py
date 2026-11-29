@@ -5,6 +5,23 @@ from langchain_core.tools import tool
 
 WORKSPACE_ROOT = Path("/mnt/dados/workspace").resolve()
 
+# Subprocess environment with extended PATH so tools like dotnet, dotnet-ef,
+# node, etc. are found even when the parent process was started without
+# loading the user's .bashrc (e.g. via SSH non-interactive session).
+_EXTRA_PATHS = [
+    "/home/mauricio/.dotnet",
+    "/home/mauricio/.dotnet/tools",
+]
+
+def _build_env() -> dict:
+    env = os.environ.copy()
+    current_path = env.get("PATH", "")
+    extra = ":".join(p for p in _EXTRA_PATHS if p not in current_path)
+    if extra:
+        env["PATH"] = current_path + ":" + extra
+    env.setdefault("DOTNET_ROOT", "/home/mauricio/.dotnet")
+    return env
+
 
 def _resolve_safe_path(relative_path: str) -> Path:
     """Ensures the agent operates strictly inside /mnt/dados/workspace."""
@@ -25,6 +42,7 @@ def clone_repository(git_url: str, folder_name: str) -> str:
         capture_output=True,
         text=True,
         timeout=120,
+        env=_build_env(),
     )
     if res.returncode != 0:
         return f"Clone failed: {res.stderr.strip()}"
@@ -84,6 +102,7 @@ def run_workspace_command(command: str, project_folder: str = "") -> str:
         capture_output=True,
         text=True,
         timeout=180,
+        env=_build_env(),
     )
     output = (res.stdout + "\n" + res.stderr).strip()
     return f"Exit code: {res.returncode}\n{output[-4000:]}"

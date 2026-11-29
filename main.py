@@ -34,6 +34,12 @@ def parse_args() -> argparse.Namespace:
         default=False,
         help="Skip tasks already recorded as approved in the DB (use after an interruption).",
     )
+    parser.add_argument(
+        "--github-token",
+        default=None,
+        metavar="TOKEN",
+        help="GitHub PAT for opening PRs. Falls back to GITHUB_TOKEN env var if not set.",
+    )
 
     # --- single-task mode ---
     parser.add_argument(
@@ -91,7 +97,7 @@ def run_single(args: argparse.Namespace):
     print("Attempts:", result["attempts"])
 
 
-def run_file(file_path: str, resume: bool = False):
+def run_file(file_path: str, resume: bool = False, github_token: str | None = None):
     from src.orchestrator.task_parser import parse_task_file
     from src.orchestrator.runner import Orchestrator
 
@@ -101,14 +107,14 @@ def run_file(file_path: str, resume: bool = False):
     if resume:
         print("[ORCHESTRATOR] Resume mode    : ON (approved tasks will be skipped)")
 
-    Orchestrator().run_task_file(task_file, resume=resume)
+    Orchestrator(github_token=github_token).run_task_file(task_file, resume=resume)
 
 
 def main():
     args = parse_args()
 
     if args.file:
-        run_file(args.file, resume=args.resume)
+        run_file(args.file, resume=args.resume, github_token=args.github_token)
     else:
         run_single(args)
 
