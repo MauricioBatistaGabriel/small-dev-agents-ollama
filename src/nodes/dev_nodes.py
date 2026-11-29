@@ -79,7 +79,11 @@ def executor_node(state: DevState) -> dict:
             "ALWAYS use the 'write_project_file' tool to create or edit files "
             "(NEVER use nano, vim or touch). "
             "Relative paths must include the project folder "
-            "(e.g. 'demo-soma/app.py'). "
+            "(e.g. 'cogniar-api/Cogniar.Api/Program.cs'). "
+            "NEVER edit .csproj files directly — to add packages use "
+            "'dotnet add package <name>' via run_workspace_command. "
+            "NEVER write TargetFramework manually — always use 'dotnet new' to scaffold. "
+            "net10.0 is the correct target framework identifier for .NET 10 (NOT net1.0). "
             "When you finish all required actions, reply only 'COMPLETED' "
             "with a short summary."
         )
