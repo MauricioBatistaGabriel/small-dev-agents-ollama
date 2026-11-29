@@ -1,0 +1,17 @@
+# Project folder inside /mnt/dados/workspace
+project_folder: demo-flask-api
+
+# Each [task] block is executed sequentially with a fresh LLM context.
+# Files created by earlier tasks persist on disk and are visible to later tasks.
+
+[task]
+objective: Create the project structure with app.py (empty Flask app) and requirements.txt containing flask
+validate: python3 -c "import ast; ast.parse(open('app.py').read())"
+
+[task]
+objective: Add a /health endpoint to app.py that returns {"status": "ok"} with HTTP 200
+validate: python3 -m pytest test_health.py -q
+
+[task]
+objective: Create test_health.py with a pytest test that starts the Flask test client and checks GET /health returns 200 and {"status": "ok"}
+validate: python3 -m pytest test_health.py -q
