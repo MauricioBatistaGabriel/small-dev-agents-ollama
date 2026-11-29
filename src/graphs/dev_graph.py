@@ -6,6 +6,7 @@ from src.nodes.dev_nodes import (
     EXECUTOR_TOOLS,
     DevState,
     architect_node,
+    reconcile_node,
     executor_node,
     validator_node,
 )
@@ -30,12 +31,14 @@ def create_dev_graph():
     builder = StateGraph(DevState)
 
     builder.add_node("architect", architect_node)
+    builder.add_node("reconcile", reconcile_node)
     builder.add_node("executor", executor_node)
     builder.add_node("tools", ToolNode(EXECUTOR_TOOLS))
     builder.add_node("validator", validator_node)
 
     builder.add_edge(START, "architect")
-    builder.add_edge("architect", "executor")
+    builder.add_edge("architect", "reconcile")   # snapshot before executor starts
+    builder.add_edge("reconcile", "executor")
     builder.add_conditional_edges(
         "executor",
         _route_executor,

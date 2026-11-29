@@ -29,6 +29,7 @@ class DevState(TypedDict):
     project_folder: str
     validation_command: str
     plan: str
+    existing_files: str          # injected by reconcile_node
     messages: Annotated[list, add_messages]
     last_error: str
     attempts: int
@@ -66,7 +67,24 @@ def architect_node(state: DevState) -> dict:
         "attempts": 0,
         "approved": False,
         "last_error": "",
+        "existing_files": "",
     }
+
+
+def reconcile_node(state: DevState) -> dict:
+    """
+    Runs between architect and executor.
+    Snapshots the current workspace files so the executor knows exactly
+    what already exists before it starts acting.
+    This prevents the executor from recreating files from scratch on a retry
+    or resuming a partially completed task.
+    """
+    current_files = list_project_files.invoke(
+        {"relative_path": state["project_folder"]}
+    )
+
+    print(f"\n[RECONCILE] Existing files snapshot:\n{current_files}\n", flush=True)
+    return {"existing_files": current_files}
 
 
 def executor_node(state: DevState) -> dict:
@@ -90,22 +108,40 @@ def executor_node(state: DevState) -> dict:
     )
 
     messages = list(state.get("messages", []))
+
     if not messages:
+        # First execution of this task — include the existing files snapshot
+        # so the executor knows what is already on disk and avoids recreating it.
+        existing = state.get("existing_files", "").strip()
+        existing_section = (
+            f"\n\nExisting files already on disk (DO NOT recreate these from scratch — "
+            f"only add or modify what the objective requires):\n{existing}"
+            if existing and existing != "Empty folder."
+            else ""
+        )
         messages.append(
             HumanMessage(
                 content=(
                     f"Project folder: {state['project_folder']}\n"
                     f"Objective: {state['objective']}\n\n"
                     f"Follow this plan:\n{state['plan']}"
+                    f"{existing_section}"
                 )
             )
         )
     elif state.get("last_error"):
+        # Retry after validation failure — re-snapshot current files so the
+        # executor knows what partial work was already done.
+        current_files = list_project_files.invoke(
+            {"relative_path": state["project_folder"]}
+        )
         messages.append(
             HumanMessage(
                 content=(
                     f"Validation failed with the error below. "
-                    f"Fix the problem:\n{state['last_error']}"
+                    f"Fix the problem — do not recreate files that already exist correctly.\n\n"
+                    f"Current files on disk:\n{current_files}\n\n"
+                    f"Error:\n{state['last_error']}"
                 )
             )
         )
@@ -135,7 +171,8 @@ def validator_node(state: DevState) -> dict:
         return {"approved": False, "last_error": error, "attempts": attempts}
 
     res = subprocess.run(
-        cmd, shell=True, cwd=str(cwd), capture_output=True, text=True, timeout=120
+        cmd, shell=True, cwd=str(cwd), capture_output=True, text=True,
+        timeout=120, env=_build_env()
     )
     if res.returncode == 0:
         print(f"\n[VALIDATOR] Success (exit 0) on attempt {attempts}!", flush=True)
